@@ -119,12 +119,21 @@ export default async function ShowDetailPage({
               </span>
             </div>
           </div>
-          <Link href={`/shows/${show.id}/settle`} className="mt-6 shrink-0">
-            <Button variant="brand" size="lg">
-              <FileSpreadsheet className="h-4 w-4" />
-              {settlement ? "View settlement" : "Settle show"}
-            </Button>
-          </Link>
+          <div className="flex items-center gap-2 mt-6 shrink-0">
+            <Link href={`/shows/${show.id}/deal/new`}>
+              <Button variant="secondary" size="lg">
+                {deal?.confirmationStatus === "confirmed"
+                  ? "Re-parse deal"
+                  : "Set up deal"}
+              </Button>
+            </Link>
+            <Link href={`/shows/${show.id}/settle`}>
+              <Button variant="brand" size="lg">
+                <FileSpreadsheet className="h-4 w-4" />
+                {settlement ? "View settlement" : "Settle show"}
+              </Button>
+            </Link>
+          </div>
         </div>
 
         {/* Key numbers strip */}
