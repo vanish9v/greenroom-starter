@@ -48,7 +48,17 @@ npm install
 
 This pulls down all the JavaScript packages the project needs. Takes about 60 seconds. You may see a few warnings — those are normal and safe to ignore.
 
-### 4. Start the app
+### 4. Configure the AI deal parser
+
+The deal-as-source-of-truth slice uses Claude to parse incoming agent deal emails. Copy the example env file and add your Anthropic API key:
+
+```bash
+cp .env.example .env.local
+```
+
+Then open `.env.local` and set `ANTHROPIC_API_KEY=...`. Get a key from [console.anthropic.com](https://console.anthropic.com/). Without it, the deal-parsing route returns a 500; everything else in the app still works.
+
+### 5. Start the app
 
 ```bash
 npm run dev
@@ -63,7 +73,7 @@ You'll see something like:
 ✓ Ready in 1.2s
 ```
 
-### 5. Open it in your browser
+### 6. Open it in your browser
 
 Go to **[http://localhost:3000](http://localhost:3000)**.
 
