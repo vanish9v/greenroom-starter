@@ -11,7 +11,11 @@ import {
   XCircle,
   Wallet,
   TrendingUp,
+  CheckCircle2,
+  Clock,
+  AlertCircle,
 } from "lucide-react";
+import type { Deal } from "@/db/schema";
 import { getShowById } from "@/lib/queries";
 import {
   Card,
@@ -48,7 +52,7 @@ export default async function SettlePage({
   const data = await getShowById(id);
   if (!data) notFound();
 
-  const { show, artist, deal, ticketSales, expenses, settlement, recoups } =
+  const { show, artist, agent, deal, ticketSales, expenses, settlement, recoups } =
     data;
 
   if (!deal) {
@@ -127,7 +131,16 @@ export default async function SettlePage({
       )}
 
       <div className="space-y-6 mt-6">
-        {!calc.supported ? (
+        <DealStatusBanner
+          deal={deal}
+          agentName={agent?.name ?? null}
+          showId={show.id}
+        />
+
+        {!calc.supported &&
+        /unresolved|ambiguity/i.test(calc.reason ?? "") ? (
+          <AmbiguityBlocker reason={calc.reason} showId={show.id} />
+        ) : !calc.supported ? (
           <UnsupportedDeal
             dealType={calc.dealType}
             deal={deal}
@@ -171,6 +184,136 @@ export default async function SettlePage({
             </p>
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function DealStatusBanner({
+  deal,
+  agentName,
+  showId,
+}: {
+  deal: Deal;
+  agentName: string | null;
+  showId: string;
+}) {
+  if (deal.confirmationStatus === "confirmed") {
+    return (
+      <div className="rounded-lg border border-brand-200/60 bg-brand-50/30 px-5 py-4 flex items-start gap-3">
+        <CheckCircle2 className="h-4 w-4 text-brand-700 mt-0.5 shrink-0" />
+        <div className="text-[12.5px] text-ink-700 leading-relaxed">
+          <span className="font-semibold text-brand-900">
+            Computed from structured deal
+          </span>
+          {agentName ? (
+            <>
+              {" "}— confirmed by{" "}
+              <span className="font-medium text-ink-900">{agentName}</span>
+              {deal.confirmedByAgentAt && (
+                <>
+                  {" "}on{" "}
+                  {new Date(deal.confirmedByAgentAt).toLocaleDateString(
+                    "en-US",
+                    { month: "short", day: "numeric", year: "numeric" },
+                  )}
+                </>
+              )}
+            </>
+          ) : (
+            " — agent confirmation captured"
+          )}
+          . Same artifact on both sides; no ambiguity in the math.
+        </div>
+      </div>
+    );
+  }
+  if (deal.confirmationStatus === "pending") {
+    return (
+      <div className="rounded-lg border border-amber-200/60 bg-amber-50/30 px-5 py-4 flex items-start gap-3">
+        <Clock className="h-4 w-4 text-amber-700 mt-0.5 shrink-0" />
+        <div className="text-[12.5px] text-ink-700 leading-relaxed">
+          <span className="font-semibold text-amber-900">
+            Math is provisional
+          </span>{" "}
+          — waiting on {agentName ?? "the agent"} to confirm the structured
+          deal. The numbers below are correct against the resolved
+          interpretation, but settlement shouldn&apos;t finalize until the
+          agent signs off.{" "}
+          <Link
+            href="/dev/emails"
+            className="text-amber-800 underline-offset-2 hover:underline"
+          >
+            Check sent confirmations
+          </Link>
+          .
+        </div>
+      </div>
+    );
+  }
+  if (deal.confirmationStatus === "rejected") {
+    return (
+      <div className="rounded-lg border border-rose-200/60 bg-rose-50/30 px-5 py-4 flex items-start gap-3">
+        <AlertCircle className="h-4 w-4 text-rose-700 mt-0.5 shrink-0" />
+        <div className="text-[12.5px] text-ink-700 leading-relaxed">
+          <span className="font-semibold text-rose-900">
+            Agent rejected the confirmation
+          </span>{" "}
+          — re-open the deal entry, fix the disagreement, and re-send.
+        </div>
+      </div>
+    );
+  }
+  // unconfirmed (default for legacy seed deals)
+  return (
+    <div className="rounded-lg border border-ink-200/60 bg-canvas-soft px-5 py-4 flex items-start gap-3">
+      <AlertCircle className="h-4 w-4 text-ink-500 mt-0.5 shrink-0" />
+      <div className="text-[12.5px] text-ink-700 leading-relaxed">
+        This deal isn&apos;t yet structured as a source-of-truth artifact.{" "}
+        <Link
+          href={`/shows/${showId}/deal/new`}
+          className="text-brand-700 font-medium hover:text-brand-800 underline-offset-2 hover:underline"
+        >
+          Set it up from the agent email
+        </Link>{" "}
+        — the parse will flag any ambiguities before saving, and the agent
+        will get a one-click confirmation link.
+      </div>
+    </div>
+  );
+}
+
+function AmbiguityBlocker({
+  reason,
+  showId,
+}: {
+  reason: string | undefined;
+  showId: string;
+}) {
+  return (
+    <div>
+      <div className="rounded-lg border border-amber-300/60 bg-amber-50/60 p-8 flex flex-col items-center text-center">
+        <div className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-amber-100 ring-1 ring-amber-200/80 mb-5">
+          <AlertTriangle className="h-5 w-5 text-amber-700" />
+        </div>
+        <h2
+          className="font-display text-[22px] font-medium text-ink-900 mb-2"
+          style={{ letterSpacing: "-0.02em" }}
+        >
+          Resolve ambiguities before settling
+        </h2>
+        <p className="text-[13px] text-ink-700 max-w-md leading-relaxed mb-6">
+          {reason ?? "The deal has unresolved ambiguities."} The settlement
+          engine refuses to silently pick an interpretation — that&apos;s how
+          disputes start.
+        </p>
+        <Link
+          href={`/shows/${showId}/deal/new`}
+          className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-amber-700 text-white text-[13px] font-medium hover:bg-amber-800 transition-colors"
+        >
+          Open deal entry
+          <ArrowRight className="h-3.5 w-3.5" />
+        </Link>
       </div>
     </div>
   );

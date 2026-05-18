@@ -1,31 +1,30 @@
 /**
  * Deal calculation logic for the in-app settlement tool.
  *
- * IMPORTANT — DELIBERATELY INCOMPLETE.
- *
- * This is the existing Greenroom settlement engine. It was built early in
- * the company's life, when most deals were flat guarantees. It currently
- * handles two deal types end-to-end:
+ * Originally built when most deals were flat guarantees. Extended by the
+ * deal-as-source-of-truth slice to handle the two deal shapes that drove
+ * 82% of customers to spreadsheets:
  *
  *   1. flat                 — $X guaranteed, optional sellout bonus
- *   2. percentage_of_gross  — X% of gross, no expense deductions, optional sellout bonus
+ *   2. percentage_of_gross  — X% of gross, no expense deductions
+ *   3. vs (standard)        — guarantee vs % of net, whichever greater
+ *   4. percentage_of_net    — % of (net minus capped expenses)
  *
- * For both, it reads `bonusesJson` and applies bonuses where it can — but
- * only the structured ones. Bonuses that exist only in `dealNotesFreetext`
- * are invisible to this engine.
+ * The vs and percentage_of_net paths handle the marketing-recoup seam from
+ * the Coastal Spell dispute: if the deal has a recoup amount but the
+ * `marketingRecoupInsideCap` boolean is null, the engine REFUSES to settle
+ * (returns supported: false with reason "unresolved ambiguity"). Math
+ * can't run on an ambiguous deal — the human must pick the interpretation
+ * first via /shows/[id]/deal/new.
  *
- * It does NOT handle:
- *
- *   - vs deals (guarantee vs % of net, whichever greater)
- *   - percentage_of_net deals (with expense deductions)
+ * Still NOT supported (out of scope for v1):
+ *   - vs flavors: walkout pots, tier ratchets, vs-gross
  *   - door deals
- *   - recoups (those flow separately through the settlement record)
- *   - tier ratchets (would need vs-deal support first)
+ *   - tier ratchets (separate from vs-flavor)
  *   - comps that count toward gross
  *
- * For unsupported deals, the tool returns { supported: false } and the UI
- * shows the "this deal type isn't yet supported" empty state. About 82% of
- * Greenroom's customers default to spreadsheets because of this.
+ * For these, the tool returns { supported: false } and the UI shows the
+ * "this deal type isn't yet supported" empty state.
  */
 
 import type { Deal, Expense, TicketSale, Bonus } from "@/db/schema";
@@ -168,6 +167,232 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
     };
   }
 
+  // ---------- vs (standard flavor) ----------
+  if (deal.dealType === "vs") {
+    if (deal.guaranteeAmount == null) {
+      return {
+        supported: false,
+        reason: "Vs deal is missing a guarantee amount.",
+        dealType: deal.dealType,
+      };
+    }
+    if (deal.percentage == null) {
+      return {
+        supported: false,
+        reason: "Vs deal is missing a percentage.",
+        dealType: deal.dealType,
+      };
+    }
+
+    // Ambiguity gate: if a recoup amount exists but its position in the
+    // math hasn't been resolved, we refuse to settle. The whole point of
+    // the slice is that the engine never silently picks an interpretation.
+    if (
+      deal.marketingRecoupAmount != null &&
+      deal.marketingRecoupInsideCap == null
+    ) {
+      return {
+        supported: false,
+        reason:
+          "Marketing recoup position is unresolved. Open the deal entry " +
+          "and pick whether the recoup sits inside or outside the expense cap.",
+        dealType: deal.dealType,
+      };
+    }
+
+    const recoup = deal.marketingRecoupAmount ?? 0;
+    const recoupInsideCap = !!deal.marketingRecoupInsideCap;
+
+    // Two ways to apply the recoup:
+    //   - inside cap: it counts toward the deductible expense pool
+    //   - outside cap: it comes off gross before percentage applies
+    let grossAfterRecoup = grossBoxOffice;
+    let expensePool = totalExpenses;
+    if (recoup > 0) {
+      if (recoupInsideCap) expensePool += recoup;
+      else grossAfterRecoup = grossBoxOffice - recoup;
+    }
+
+    const netAfterRecoup = grossAfterRecoup - totalFees;
+    const cappedExpenses = Math.min(expensePool, deal.expenseCap ?? Infinity);
+    const netAfterExpenses = Math.max(0, netAfterRecoup - cappedExpenses);
+    const pctPayout = netAfterExpenses * deal.percentage;
+    const baseTotal = Math.max(deal.guaranteeAmount, pctPayout);
+    const overridesGuarantee = pctPayout > deal.guaranteeAmount;
+
+    // Bonuses only paid when the artist hit the percentage (i.e. the
+    // percentage payout was the binding side of the max). Matches the
+    // seed's computeSettlement.
+    const bonusResult = applyBonuses(parseBonuses(deal), {
+      gross: grossBoxOffice,
+      tickets,
+      capacity: venueCapacity,
+    });
+    const bonusesApplied = overridesGuarantee ? bonusResult.applied : [];
+    const bonusesNotTriggered = overridesGuarantee
+      ? bonusResult.notTriggered
+      : bonusResult.applied
+          .map((b) => ({
+            ...b,
+            reason:
+              "Percentage didn't beat guarantee — vs-deal bonuses don't trigger when the guarantee floor is binding",
+          }))
+          .concat(bonusResult.notTriggered);
+    const bonusTotal = bonusesApplied.reduce((s, b) => s + b.amount, 0);
+    const totalToArtist = baseTotal + bonusTotal;
+
+    const steps: { label: string; value: number; note?: string }[] = [
+      { label: "Gross box office", value: grossBoxOffice },
+    ];
+    if (recoup > 0 && !recoupInsideCap) {
+      steps.push({
+        label: "− Marketing recoup",
+        value: recoup,
+        note: "Outside the expense cap — deducted from gross before percentage applies",
+      });
+    }
+    steps.push({
+      label: "− Fees",
+      value: totalFees,
+      note: "Credit card + ticketing platform",
+    });
+    steps.push({
+      label:
+        deal.expenseCap != null
+          ? `− Expenses (capped at ${deal.expenseCap.toLocaleString()})`
+          : "− Expenses",
+      value: cappedExpenses,
+      note:
+        recoup > 0 && recoupInsideCap
+          ? `Includes ${recoup.toLocaleString()} marketing recoup inside the cap`
+          : undefined,
+    });
+    steps.push({
+      label: "Net after expenses",
+      value: netAfterExpenses,
+    });
+    steps.push({
+      label: `× ${(deal.percentage * 100).toFixed(0)}%`,
+      value: pctPayout,
+      note: overridesGuarantee
+        ? "Percentage of net exceeds guarantee — artist gets the percentage"
+        : "Percentage of net falls below guarantee — guarantee floor is binding",
+    });
+    if (!overridesGuarantee) {
+      steps.push({
+        label: "Guarantee floor (binding)",
+        value: deal.guaranteeAmount,
+        note: `vs deal: max(${deal.guaranteeAmount.toLocaleString()}, ${pctPayout.toFixed(0)}) = guarantee`,
+      });
+    }
+    for (const b of bonusesApplied) {
+      steps.push({ label: b.label, value: b.amount, note: b.reason });
+    }
+
+    return {
+      supported: true,
+      grossBoxOffice,
+      netBoxOffice,
+      totalExpenses,
+      totalToArtist,
+      steps,
+      finalFormula: overridesGuarantee
+        ? `(gross${recoup > 0 && !recoupInsideCap ? " − recoup" : ""} − fees − capped expenses) × ${deal.percentage} = ${pctPayout.toFixed(2)} (beat $${deal.guaranteeAmount.toLocaleString()} guarantee)`
+        : `max(guarantee $${deal.guaranteeAmount.toLocaleString()}, ${(deal.percentage * 100).toFixed(0)}% net = $${pctPayout.toFixed(2)}) = $${deal.guaranteeAmount.toLocaleString()}`,
+      bonusesApplied,
+      bonusesNotTriggered,
+    };
+  }
+
+  // ---------- percentage of net ----------
+  if (deal.dealType === "percentage_of_net") {
+    if (deal.percentage == null) {
+      return {
+        supported: false,
+        reason: "Percentage-of-net deal is missing a percentage.",
+        dealType: deal.dealType,
+      };
+    }
+    if (
+      deal.marketingRecoupAmount != null &&
+      deal.marketingRecoupInsideCap == null
+    ) {
+      return {
+        supported: false,
+        reason:
+          "Marketing recoup position is unresolved. Open the deal entry " +
+          "and pick whether the recoup sits inside or outside the expense cap.",
+        dealType: deal.dealType,
+      };
+    }
+
+    const recoup = deal.marketingRecoupAmount ?? 0;
+    const recoupInsideCap = !!deal.marketingRecoupInsideCap;
+
+    let grossAfterRecoup = grossBoxOffice;
+    let expensePool = totalExpenses;
+    if (recoup > 0) {
+      if (recoupInsideCap) expensePool += recoup;
+      else grossAfterRecoup = grossBoxOffice - recoup;
+    }
+
+    const netAfterRecoup = grossAfterRecoup - totalFees;
+    const cappedExpenses = Math.min(expensePool, deal.expenseCap ?? Infinity);
+    const netAfterExpenses = Math.max(0, netAfterRecoup - cappedExpenses);
+    const pctPayout = netAfterExpenses * deal.percentage;
+
+    const bonusResult = applyBonuses(parseBonuses(deal), {
+      gross: grossBoxOffice,
+      tickets,
+      capacity: venueCapacity,
+    });
+    const totalToArtist = pctPayout + bonusResult.totalApplied;
+
+    const steps: { label: string; value: number; note?: string }[] = [
+      { label: "Gross box office", value: grossBoxOffice },
+    ];
+    if (recoup > 0 && !recoupInsideCap) {
+      steps.push({
+        label: "− Marketing recoup",
+        value: recoup,
+        note: "Outside the expense cap — deducted from gross before percentage applies",
+      });
+    }
+    steps.push({ label: "− Fees", value: totalFees });
+    steps.push({
+      label:
+        deal.expenseCap != null
+          ? `− Expenses (capped at ${deal.expenseCap.toLocaleString()})`
+          : "− Expenses",
+      value: cappedExpenses,
+      note:
+        recoup > 0 && recoupInsideCap
+          ? `Includes ${recoup.toLocaleString()} marketing recoup inside the cap`
+          : undefined,
+    });
+    steps.push({ label: "Net after expenses", value: netAfterExpenses });
+    steps.push({
+      label: `× ${(deal.percentage * 100).toFixed(0)}%`,
+      value: pctPayout,
+      note: "Percentage of net — no guarantee floor",
+    });
+    for (const b of bonusResult.applied) {
+      steps.push({ label: b.label, value: b.amount, note: b.reason });
+    }
+
+    return {
+      supported: true,
+      grossBoxOffice,
+      netBoxOffice,
+      totalExpenses,
+      totalToArtist,
+      steps,
+      finalFormula: `(gross${recoup > 0 && !recoupInsideCap ? " − recoup" : ""} − fees − capped expenses) × ${deal.percentage} = ${pctPayout.toFixed(2)}`,
+      bonusesApplied: bonusResult.applied,
+      bonusesNotTriggered: bonusResult.notTriggered,
+    };
+  }
+
   // ---------- everything else: not supported ----------
   const friendlyName: Record<Deal["dealType"], string> = {
     flat: "Flat guarantee",
@@ -182,7 +407,8 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
     dealType: deal.dealType,
     reason:
       `${friendlyName[deal.dealType]} deals aren't supported in the in-app tool yet. ` +
-      `Power users at venues like The Crescent default to spreadsheets for these.`,
+      `Power users at venues like The Crescent default to spreadsheets for these. ` +
+      `Walkout pots, tier ratchets, and vs-gross flavors are out of scope for v1.`,
   };
 }
 

@@ -1379,12 +1379,19 @@ async function main() {
   );
   // Expenses — note marketing is now a regular expense; the disputed marketing
   // recoup is a separate line-item in recoups (where it conceptually belongs).
+  // Expenses sum to $2,500 — at the cap. This is what makes the demo
+  // visceral: with insideCap=true, total deductible = cap = $2,500 (recoup
+  // absorbed within); with insideCap=false, total deductible = $2,500 AND
+  // recoup comes off gross first. The two interpretations differ by
+  // (recoup × percentage) = $720, exactly the disputed concession amount.
   for (const [idx, e] of [
     { category: "sound" as const, amount: 400, description: null },
     { category: "lights" as const, amount: 220, description: null },
     { category: "production" as const, amount: 280, description: null },
     { category: "hospitality" as const, amount: 480, description: null },
     { category: "backline" as const, amount: 220, description: null },
+    { category: "marketing" as const, amount: 500, description: "Spotify ad campaign + IG promo" },
+    { category: "security" as const, amount: 400, description: "Door + bouncers (650 cap)" },
   ].entries()) {
     expensesToInsert.push({
       id: `exp_${coastalShowId}_${idx}`,
@@ -1424,7 +1431,7 @@ async function main() {
     completedByUserId: MARIANA_ID,
     grossBoxOffice: 19840,
     netBoxOffice: 17856,
-    totalExpenses: 1600,
+    totalExpenses: 2500,
     totalToArtist: 12285,
     recoupsJson: JSON.stringify(coastalRecoups),
     signoffText: "OK — but flag any future marketing recoup deals.",
