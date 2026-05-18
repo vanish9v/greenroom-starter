@@ -34,6 +34,8 @@ import {
   comps,
   expenses,
   settlements,
+  dealEmails,
+  outboundEmails,
   type Bonus,
   type Recoup,
   type SettlementStage,
@@ -852,6 +854,8 @@ function dateOffset(days: number): string {
 async function main() {
   console.log("🌱 Seeding 18-month Greenroom dataset…");
 
+  await db.delete(outboundEmails);
+  await db.delete(dealEmails);
   await db.delete(settlements);
   await db.delete(expenses);
   await db.delete(comps);
@@ -1428,6 +1432,46 @@ async function main() {
       "Disputed by WME (Daniel Hwang) on 3/18 over the $900 marketing recoup. Marcus authorized additional $720 to resolve, but the formal revision hasn't been pushed back into the system yet. Final agreed: $12,285 (vs originally calculated $11,565). See email thread for context. Going forward: deal emails must specify marketing recoup as inside or outside expense cap.",
   });
 
+  // -------- Coastal Spell deal email (the source of the ambiguity) --------
+  //
+  // The raw email that started the Coastal Spell dispute. The deal-as-source-
+  // of-truth slice uses this as the input to the AI parser. The 9-word
+  // sentence "Marketing recoup of $900 against gross" is the load-bearing
+  // ambiguity — the parser must flag it, and Mariana resolves it before the
+  // deal can be saved as a structured, agent-confirmed record.
+  const coastalDealEmailBody = `From: Andrea Pelletier <apelletier@wme.com>
+To: Mariana Reyes <mariana@thecrescentnashville.com>
+Date: Thursday, December 12, 2024, 11:47 PM
+Subject: Coastal Spell — Nashville routing, March 2025
+
+Mariana,
+
+Hope all's well. Looking at routing for Coastal Spell's new tour. They've
+got new material out and we're routing the Southeast in March. Nashville
+date would be March 14, Friday — 650 cap fits well for them right now.
+
+Deal: $5,000 vs 80% of net after expenses, whichever greater. Expenses
+capped at $2,500. Hospitality cap $500. +$1,000 bonus if gross > $25k.
+
+Marketing recoup of $900 against gross.
+
+Let me know if this works on your end and I'll send Daniel the routing
+details next week.
+
+Andrea`;
+
+  const dealEmailsToInsert: (typeof dealEmails.$inferInsert)[] = [
+    {
+      id: `dlmail_${coastalShowId}`,
+      showId: coastalShowId,
+      rawText: coastalDealEmailBody,
+      parsedAt: null,
+      parserVersion: null,
+      parsedDealJson: null,
+      ambiguitiesJson: null,
+    },
+  ];
+
   // Bulk insert
   console.log(`   Inserting ${showsToInsert.length} shows…`);
   const chunkArr = <T>(arr: T[], size: number): T[][] =>
@@ -1439,6 +1483,7 @@ async function main() {
   for (const c of chunkArr(compsToInsert, 50)) await db.insert(comps).values(c);
   for (const c of chunkArr(expensesToInsert, 50)) await db.insert(expenses).values(c);
   for (const c of chunkArr(settlementsToInsert, 50)) await db.insert(settlements).values(c);
+  for (const c of chunkArr(dealEmailsToInsert, 50)) await db.insert(dealEmails).values(c);
 
   // BC11 finalization: artist's priorShowCount left stale despite many shows
   for (const bc of breadcrumbsToFinalize) {

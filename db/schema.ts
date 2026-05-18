@@ -125,6 +125,27 @@ export const deals = sqliteTable("deals", {
   bonusesJson: text("bonuses_json"),
   dealNotesFreetext: text("deal_notes_freetext"),
 
+  // ---- Slice: deal-as-source-of-truth ----
+  // Hoisted recoup fields (the Coastal Spell seam). `insideCap` is null until
+  // Mariana resolves the ambiguity at parse time.
+  marketingRecoupAmount: real("marketing_recoup_amount"),
+  marketingRecoupInsideCap: integer("marketing_recoup_inside_cap", {
+    mode: "boolean",
+  }),
+
+  // Provenance back to the parsed email (logical FK; unenforced to avoid
+  // circular schema reference).
+  parsedFromEmailId: text("parsed_from_email_id"),
+
+  // Two-party confirmation lifecycle
+  confirmationStatus: text("confirmation_status", {
+    enum: ["unconfirmed", "pending", "confirmed", "rejected"],
+  })
+    .notNull()
+    .default("unconfirmed"),
+  confirmedByAgentAt: integer("confirmed_by_agent_at", { mode: "timestamp" }),
+  confirmationToken: text("confirmation_token"),
+
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
 
@@ -281,6 +302,60 @@ export const settlements = sqliteTable("settlements", {
   notes: text("notes"),
 });
 
+// -------- Deal emails (raw email + parser artifact) --------
+
+/**
+ * The raw deal email pasted by Mariana, paired with the LLM's structured
+ * extraction and any ambiguities flagged. Powers the "parse → review →
+ * confirm" flow that turns an 80-word agent email into an unambiguous,
+ * agent-confirmed deal record.
+ *
+ * `parsedDealJson` and `ambiguitiesJson` are null until the parser has
+ * run. Re-parses overwrite both.
+ *
+ * ambiguitiesJson schema (see `Ambiguity` type below):
+ *   [
+ *     { id, field, message, options: [{ id, label, description? }],
+ *       resolution: { optionId, resolvedAt, by } | null }
+ *   ]
+ */
+export const dealEmails = sqliteTable("deal_emails", {
+  id: text("id").primaryKey(),
+  showId: text("show_id")
+    .notNull()
+    .references(() => shows.id),
+  rawText: text("raw_text").notNull(),
+  parsedAt: integer("parsed_at", { mode: "timestamp" }),
+  parserVersion: text("parser_version"),
+  parsedDealJson: text("parsed_deal_json"),
+  ambiguitiesJson: text("ambiguities_json"),
+});
+
+// -------- Outbound emails (mocked send log) --------
+
+/**
+ * All emails Greenroom "sends" — confirmation requests to agents,
+ * clarification requests, receipts back to the venue. In production this
+ * would be a real outbound queue (SES / Resend); here it's a table we
+ * write to and inspect at /dev/emails.
+ */
+export const outboundEmails = sqliteTable("outbound_emails", {
+  id: text("id").primaryKey(),
+  dealId: text("deal_id").references(() => deals.id),
+  toAddress: text("to_address").notNull(),
+  subject: text("subject").notNull(),
+  bodyHtml: text("body_html").notNull(),
+  bodyText: text("body_text").notNull(),
+  sentAt: integer("sent_at", { mode: "timestamp" }).notNull(),
+  emailType: text("email_type", {
+    enum: [
+      "confirmation_request",
+      "confirmation_receipt",
+      "clarification_request",
+    ],
+  }).notNull(),
+});
+
 // -------- Type exports for convenience --------
 
 export type User = typeof users.$inferSelect;
@@ -294,6 +369,8 @@ export type TicketSale = typeof ticketSales.$inferSelect;
 export type Comp = typeof comps.$inferSelect;
 export type Expense = typeof expenses.$inferSelect;
 export type Settlement = typeof settlements.$inferSelect;
+export type DealEmail = typeof dealEmails.$inferSelect;
+export type OutboundEmail = typeof outboundEmails.$inferSelect;
 
 // -------- Decoded JSON helpers --------
 
@@ -330,6 +407,25 @@ export type Recoup = {
   label: string;
   amount: number;
   status: "agreed" | "disputed" | "withdrawn";
+};
+
+/**
+ * An ambiguity the AI parser surfaced from a deal email. Mariana resolves
+ * each one before the deal can be saved as a structured record. The
+ * resolution captures who/when for audit.
+ */
+export type AmbiguityClass =
+  | "marketing_recoup_position"
+  | "percentage_basis"
+  | "bonus_trigger"
+  | "cap_scope";
+
+export type Ambiguity = {
+  id: string;
+  field: AmbiguityClass;
+  message: string;
+  options: { id: string; label: string; description?: string }[];
+  resolution: { optionId: string; resolvedAt: string; by: string } | null;
 };
 
 export type SettlementStage = Settlement["status"];
