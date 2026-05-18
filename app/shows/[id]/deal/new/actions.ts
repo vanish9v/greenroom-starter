@@ -4,8 +4,22 @@ import { revalidatePath } from "next/cache";
 import { randomBytes } from "crypto";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { deals, dealEmails, outboundEmails } from "@/db/schema";
+import {
+  deals,
+  dealEmails,
+  outboundEmails,
+  shows,
+  artists,
+  agents,
+  venues,
+} from "@/db/schema";
+import { renderConfirmationEmail } from "@/lib/dealEmail";
+import { formatShowDateFull } from "@/lib/format";
 import type { ParsedDealFields, ParsedAmbiguity } from "@/lib/dealParser";
+
+function appUrl(): string {
+  return process.env.APP_URL ?? "http://localhost:3000";
+}
 
 type Resolution = { ambiguityId: string; optionId: string };
 
@@ -84,6 +98,7 @@ export async function saveDealAction({
     confirmationToken,
   };
 
+  const dealId = existing?.id ?? `deal_${showId}`;
   if (existing) {
     await db
       .update(deals)
@@ -91,19 +106,55 @@ export async function saveDealAction({
       .where(eq(deals.id, existing.id));
   } else {
     await db.insert(deals).values({
-      id: `deal_${showId}`,
+      id: dealId,
       ...sharedFields,
       dealNotesFreetext: null,
       createdAt: new Date(),
     });
   }
 
-  // M4 will hook in here: generate confirmation email body, insert into
-  // outbound_emails, and (in production) actually send. For now the deal
-  // is in "pending" with a token ready to use.
+  // 3. Generate + "send" the confirmation email to the agent
+  const showRow = (
+    await db
+      .select({
+        show: shows,
+        artist: artists,
+        agent: agents,
+        venue: venues,
+      })
+      .from(shows)
+      .leftJoin(artists, eq(shows.artistId, artists.id))
+      .leftJoin(agents, eq(artists.agentId, agents.id))
+      .leftJoin(venues, eq(shows.venueId, venues.id))
+      .where(eq(shows.id, showId))
+  )[0];
+
+  if (showRow?.artist && showRow.venue) {
+    const confirmationUrl = `${appUrl()}/confirm-deal/${confirmationToken}`;
+    const email = renderConfirmationEmail({
+      deal,
+      artistName: showRow.artist.name,
+      showDateFormatted: formatShowDateFull(showRow.show.date),
+      venueName: showRow.venue.name,
+      bookerName: "Mariana Reyes",
+      agentName: showRow.agent?.name ?? null,
+      confirmationUrl,
+    });
+    await db.insert(outboundEmails).values({
+      id: `obe_conf_${dealId}_${Date.now()}`,
+      dealId,
+      toAddress: showRow.agent?.email ?? "agent@unknown.com",
+      subject: email.subject,
+      bodyHtml: email.html,
+      bodyText: email.text,
+      sentAt: new Date(),
+      emailType: "confirmation_request",
+    });
+  }
 
   revalidatePath(`/shows/${showId}`);
   revalidatePath(`/shows/${showId}/settle`);
+  revalidatePath(`/dev/emails`);
 }
 
 /**
